@@ -1,0 +1,405 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Generate project
+        run: |
+          mkdir -p MultiShop
+          cd MultiShop
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MultiShop"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.multishop"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.multishop"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.MultiShop">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/multishop
+          cat > app/src/main/java/com/example/multishop/MainActivity.kt <<'EOF_FILE'
+          package com.example.multishop
+
+          import android.annotation.SuppressLint
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.View
+          import android.view.ViewGroup
+          import android.webkit.CookieManager
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.FrameLayout
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+          import com.google.android.material.progressindicator.LinearProgressIndicator
+          import com.google.android.material.tabs.TabLayout
+
+          class MainActivity : AppCompatActivity() {
+
+              private class Site(val title: String, val url: String)
+
+              // Три сайта: название вкладки и стартовая страница.
+              private val sites = listOf(
+                  Site("FunPay", "https://funpay.com/"),
+                  Site("GGSel", "https://ggsel.net/"),
+                  Site("Playerok", "https://playerok.com/")
+              )
+
+              private val webViews = mutableListOf<WebView>()
+              private val loaded = BooleanArray(sites.size)
+              private var current = 0
+
+              private lateinit var tabs: TabLayout
+              private lateinit var progress: LinearProgressIndicator
+              private lateinit var refresh: SwipeRefreshLayout
+              private lateinit var container: FrameLayout
+
+              private var filePathCallback: ValueCallback<Array<Uri>>? = null
+              private val fileChooser =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                      filePathCallback?.onReceiveValue(
+                          WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                      )
+                      filePathCallback = null
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  tabs = findViewById(R.id.tabs)
+                  progress = findViewById(R.id.progress)
+                  refresh = findViewById(R.id.refresh)
+                  container = findViewById(R.id.container)
+
+                  sites.forEachIndexed { index, site ->
+                      val webView = createWebView(index)
+                      webView.visibility = View.GONE
+                      container.addView(
+                          webView,
+                          FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT
+                          )
+                      )
+                      webViews.add(webView)
+                      tabs.addTab(tabs.newTab().setText(site.title))
+                  }
+
+                  refresh.setOnRefreshListener { webViews[current].reload() }
+                  // Тянуть вниз для обновления только когда страница прокручена в самый верх.
+                  refresh.setOnChildScrollUpCallback { _, _ -> webViews[current].canScrollVertically(-1) }
+
+                  tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+                      override fun onTabSelected(tab: TabLayout.Tab) = showTab(tab.position)
+                      override fun onTabUnselected(tab: TabLayout.Tab) {}
+                      // Повторное нажатие на активную вкладку — прокрутка страницы вверх.
+                      override fun onTabReselected(tab: TabLayout.Tab) {
+                          webViews[tab.position].scrollTo(0, 0)
+                      }
+                  })
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          val webView = webViews[current]
+                          if (webView.canGoBack()) {
+                              webView.goBack()
+                          } else {
+                              isEnabled = false
+                              onBackPressedDispatcher.onBackPressed()
+                          }
+                      }
+                  })
+
+                  // Открываем ту вкладку, на которой пользователь был в прошлый раз.
+                  val saved = getPreferences(MODE_PRIVATE).getInt(KEY_TAB, 0).coerceIn(0, sites.lastIndex)
+                  tabs.getTabAt(saved)?.select()
+                  showTab(saved)
+              }
+
+              private fun showTab(index: Int) {
+                  current = index
+                  webViews.forEachIndexed { i, webView ->
+                      webView.visibility = if (i == index) View.VISIBLE else View.GONE
+                  }
+                  // Сайт загружается только при первом открытии вкладки.
+                  if (!loaded[index]) {
+                      loaded[index] = true
+                      webViews[index].loadUrl(sites[index].url)
+                  }
+                  refresh.isRefreshing = false
+                  updateProgress(webViews[index].progress)
+                  getPreferences(MODE_PRIVATE).edit().putInt(KEY_TAB, index).apply()
+              }
+
+              private fun updateProgress(value: Int) {
+                  progress.visibility = if (value in 1..99) View.VISIBLE else View.GONE
+                  progress.setProgressCompat(value, true)
+                  if (value >= 100) refresh.isRefreshing = false
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun createWebView(index: Int): WebView {
+                  val webView = WebView(this)
+
+                  with(webView.settings) {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                      setSupportZoom(true)
+                      builtInZoomControls = true
+                      displayZoomControls = false
+                      mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                      // Убираем метку "wv", по которой некоторые сайты определяют встроенный браузер.
+                      userAgentString = userAgentString.replace("; wv", "")
+                  }
+
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(
+                          view: WebView,
+                          request: WebResourceRequest
+                      ): Boolean {
+                          val uri = request.url
+                          return when (uri.scheme) {
+                              "http", "https" -> false // ссылки остаются внутри приложения
+                              else -> {
+                                  openExternal(uri) // tel:, mailto:, intent: и т.п.
+                                  true
+                              }
+                          }
+                      }
+
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          if (index == current) refresh.isRefreshing = false
+                      }
+                  }
+
+                  webView.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView, newProgress: Int) {
+                          if (index == current) updateProgress(newProgress)
+                      }
+
+                      override fun onShowFileChooser(
+                          webView: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: FileChooserParams
+                      ): Boolean {
+                          filePathCallback?.onReceiveValue(null)
+                          filePathCallback = callback
+                          return try {
+                              fileChooser.launch(params.createIntent())
+                              true
+                          } catch (e: ActivityNotFoundException) {
+                              filePathCallback = null
+                              false
+                          }
+                      }
+                  }
+
+                  webView.setDownloadListener { url, _, _, _, _ -> openExternal(Uri.parse(url)) }
+                  return webView
+              }
+
+              private fun openExternal(uri: Uri) {
+                  try {
+                      startActivity(Intent(Intent.ACTION_VIEW, uri))
+                  } catch (_: ActivityNotFoundException) {
+                      // Нет приложения для этой ссылки — ничего не делаем.
+                  }
+              }
+
+              override fun onPause() {
+                  CookieManager.getInstance().flush() // сохраняем входы в аккаунты
+                  super.onPause()
+              }
+
+              override fun onDestroy() {
+                  webViews.forEach {
+                      container.removeView(it)
+                      it.destroy()
+                  }
+                  webViews.clear()
+                  super.onDestroy()
+              }
+
+              companion object {
+                  private const val KEY_TAB = "tab"
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">MultiShop</string>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.MultiShop" parent="Theme.Material3.DayNight.NoActionBar" />
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical">
+
+              <com.google.android.material.tabs.TabLayout
+                  android:id="@+id/tabs"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  app:tabGravity="fill"
+                  app:tabMode="fixed" />
+
+              <com.google.android.material.progressindicator.LinearProgressIndicator
+                  android:id="@+id/progress"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:max="100"
+                  android:visibility="gone" />
+
+              <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                  android:id="@+id/refresh"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1">
+
+                  <FrameLayout
+                      android:id="@+id/container"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent" />
+              </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+          </LinearLayout>
+          EOF_FILE
+
+      - name: Build APK
+        working-directory: MultiShop
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultiShop-apk
+          path: MultiShop/app/build/outputs/apk/debug/app-debug.apk
