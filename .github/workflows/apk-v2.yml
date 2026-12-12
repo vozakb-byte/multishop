@@ -1,0 +1,703 @@
+name: Build APK v2
+
+on:
+  workflow_dispatch:
+  push:
+
+env:
+  # Номер иконки приложения: 1 (Вкладки), 2 (Магазин), 3 (Геймпад), 4 (Кристалл) или 5 (MultiShop)
+  ICON: "5"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Generate project
+        run: |
+          mkdir -p MultiShop
+          cd MultiShop
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MultiShop"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.multishop"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.multishop"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "1.1"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+              implementation("androidx.webkit:webkit:1.11.0")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.MultiShop">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/multishop
+          cat > app/src/main/java/com/example/multishop/MainActivity.kt <<'EOF_FILE'
+          package com.example.multishop
+
+          import android.annotation.SuppressLint
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.View
+          import android.view.ViewGroup
+          import android.webkit.CookieManager
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.FrameLayout
+          import android.widget.ImageButton
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+          import androidx.webkit.WebSettingsCompat
+          import androidx.webkit.WebViewFeature
+          import com.google.android.material.progressindicator.LinearProgressIndicator
+          import com.google.android.material.tabs.TabLayout
+
+          class MainActivity : AppCompatActivity() {
+
+              private class Site(val title: String, val url: String)
+
+              // Три сайта: название вкладки и стартовая страница.
+              private val sites = listOf(
+                  Site("FunPay", "https://funpay.com/"),
+                  Site("GGSel", "https://ggsel.net/"),
+                  Site("Playerok", "https://playerok.com/")
+              )
+
+              private val webViews = mutableListOf<WebView>()
+              private val loaded = BooleanArray(sites.size)
+              private var current = 0
+              private var preloadStarted = false
+
+              private lateinit var tabs: TabLayout
+              private lateinit var progress: LinearProgressIndicator
+              private lateinit var refresh: SwipeRefreshLayout
+              private lateinit var container: FrameLayout
+              private lateinit var btnBack: ImageButton
+              private lateinit var btnForward: ImageButton
+              private lateinit var btnReload: ImageButton
+              private lateinit var btnHome: ImageButton
+
+              private var filePathCallback: ValueCallback<Array<Uri>>? = null
+              private val fileChooser =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                      filePathCallback?.onReceiveValue(
+                          WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                      )
+                      filePathCallback = null
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  tabs = findViewById(R.id.tabs)
+                  progress = findViewById(R.id.progress)
+                  refresh = findViewById(R.id.refresh)
+                  container = findViewById(R.id.container)
+                  btnBack = findViewById(R.id.btn_back)
+                  btnForward = findViewById(R.id.btn_forward)
+                  btnReload = findViewById(R.id.btn_reload)
+                  btnHome = findViewById(R.id.btn_home)
+
+                  sites.forEachIndexed { index, site ->
+                      val webView = createWebView(index)
+                      webView.visibility = View.INVISIBLE
+                      container.addView(
+                          webView,
+                          FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT
+                          )
+                      )
+                      webViews.add(webView)
+                      tabs.addTab(tabs.newTab().setText(site.title))
+                  }
+
+                  refresh.setOnRefreshListener { webViews[current].reload() }
+                  // Тянуть вниз для обновления только когда страница прокручена в самый верх.
+                  refresh.setOnChildScrollUpCallback { _, _ -> webViews[current].canScrollVertically(-1) }
+
+                  // Нижняя панель кнопок.
+                  btnBack.setOnClickListener {
+                      val webView = webViews[current]
+                      if (webView.canGoBack()) webView.goBack()
+                  }
+                  btnForward.setOnClickListener {
+                      val webView = webViews[current]
+                      if (webView.canGoForward()) webView.goForward()
+                  }
+                  btnReload.setOnClickListener { webViews[current].reload() }
+                  btnHome.setOnClickListener { webViews[current].loadUrl(sites[current].url) }
+
+                  tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+                      override fun onTabSelected(tab: TabLayout.Tab) = showTab(tab.position)
+                      override fun onTabUnselected(tab: TabLayout.Tab) {}
+                      // Повторное нажатие на активную вкладку — прокрутка страницы вверх.
+                      override fun onTabReselected(tab: TabLayout.Tab) {
+                          webViews[tab.position].scrollTo(0, 0)
+                      }
+                  })
+
+                  // Системная кнопка/жест «назад» тоже ходит по истории сайта.
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          val webView = webViews[current]
+                          if (webView.canGoBack()) {
+                              webView.goBack()
+                          } else {
+                              isEnabled = false
+                              onBackPressedDispatcher.onBackPressed()
+                          }
+                      }
+                  })
+
+                  // Открываем ту вкладку, на которой пользователь был в прошлый раз.
+                  val saved = getPreferences(MODE_PRIVATE).getInt(KEY_TAB, 0).coerceIn(0, sites.lastIndex)
+                  tabs.getTabAt(saved)?.select()
+                  showTab(saved)
+              }
+
+              private fun showTab(index: Int) {
+                  current = index
+                  webViews.forEachIndexed { i, webView ->
+                      webView.visibility = if (i == index) View.VISIBLE else View.INVISIBLE
+                  }
+                  // Сайт загружается при первом открытии вкладки (остальные подгрузятся в фоне).
+                  if (!loaded[index]) {
+                      loaded[index] = true
+                      webViews[index].loadUrl(sites[index].url)
+                  }
+                  refresh.isRefreshing = false
+                  updateProgress(webViews[index].progress)
+                  updateNav()
+                  getPreferences(MODE_PRIVATE).edit().putInt(KEY_TAB, index).apply()
+              }
+
+              // Когда первая страница загрузилась, тихо грузим остальные вкладки,
+              // чтобы переключение между ними было мгновенным.
+              private fun preloadOthers() {
+                  if (preloadStarted) return
+                  preloadStarted = true
+                  webViews.forEachIndexed { i, webView ->
+                      if (!loaded[i]) {
+                          loaded[i] = true
+                          webView.loadUrl(sites[i].url)
+                      }
+                  }
+              }
+
+              private fun updateProgress(value: Int) {
+                  progress.visibility = if (value in 1..99) View.VISIBLE else View.GONE
+                  progress.setProgressCompat(value, true)
+                  if (value >= 100) refresh.isRefreshing = false
+              }
+
+              private fun updateNav() {
+                  val webView = webViews[current]
+                  setNavButton(btnBack, webView.canGoBack())
+                  setNavButton(btnForward, webView.canGoForward())
+              }
+
+              private fun setNavButton(button: ImageButton, enabled: Boolean) {
+                  button.isEnabled = enabled
+                  button.alpha = if (enabled) 1f else 0.35f
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun createWebView(index: Int): WebView {
+                  val webView = WebView(this)
+
+                  with(webView.settings) {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                      setSupportZoom(true)
+                      builtInZoomControls = true
+                      displayZoomControls = false
+                      javaScriptCanOpenWindowsAutomatically = true
+                      cacheMode = WebSettings.LOAD_DEFAULT
+                      // Проверка Safe Browsing замедляет открытие страниц.
+                      safeBrowsingEnabled = false
+                      mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                      // Делаем так, чтобы сайт видел обычный мобильный Chrome, а не встроенный браузер.
+                      userAgentString = userAgentString
+                          .replace("; wv", "")
+                          .replace("Version/4.0 ", "")
+                  }
+
+                  // WebView по умолчанию добавляет к запросам заголовок с именем приложения
+                  // (X-Requested-With), по которому некоторые сайты блокируют встроенные браузеры.
+                  if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                      WebSettingsCompat.setRequestedWithHeaderOriginAllowList(
+                          webView.settings,
+                          emptySet()
+                      )
+                  }
+
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(
+                          view: WebView,
+                          request: WebResourceRequest
+                      ): Boolean {
+                          val uri = request.url
+                          return when (uri.scheme) {
+                              "http", "https" -> false // ссылки остаются внутри приложения
+                              else -> {
+                                  openExternal(uri) // tel:, mailto:, intent: и т.п.
+                                  true
+                              }
+                          }
+                      }
+
+                      override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                          if (index == current) updateNav()
+                      }
+
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          if (index == current) {
+                              refresh.isRefreshing = false
+                              updateNav()
+                              view.postDelayed({ preloadOthers() }, 1000)
+                          }
+                      }
+                  }
+
+                  webView.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView, newProgress: Int) {
+                          if (index == current) updateProgress(newProgress)
+                      }
+
+                      override fun onShowFileChooser(
+                          webView: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: FileChooserParams
+                      ): Boolean {
+                          filePathCallback?.onReceiveValue(null)
+                          filePathCallback = callback
+                          return try {
+                              fileChooser.launch(params.createIntent())
+                              true
+                          } catch (e: ActivityNotFoundException) {
+                              filePathCallback = null
+                              false
+                          }
+                      }
+                  }
+
+                  webView.setDownloadListener { url, _, _, _, _ -> openExternal(Uri.parse(url)) }
+                  return webView
+              }
+
+              private fun openExternal(uri: Uri) {
+                  try {
+                      startActivity(Intent(Intent.ACTION_VIEW, uri))
+                  } catch (_: ActivityNotFoundException) {
+                      // Нет приложения для этой ссылки — ничего не делаем.
+                  }
+              }
+
+              override fun onPause() {
+                  CookieManager.getInstance().flush() // сохраняем входы в аккаунты
+                  super.onPause()
+              }
+
+              override fun onDestroy() {
+                  webViews.forEach {
+                      container.removeView(it)
+                      it.destroy()
+                  }
+                  webViews.clear()
+                  super.onDestroy()
+              }
+
+              companion object {
+                  private const val KEY_TAB = "tab"
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">MultiShop</string>
+              <string name="back">Назад</string>
+              <string name="forward">Вперёд</string>
+              <string name="reload">Обновить</string>
+              <string name="home">На главную страницу сайта</string>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.MultiShop" parent="Theme.Material3.DayNight.NoActionBar" />
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical">
+
+              <com.google.android.material.tabs.TabLayout
+                  android:id="@+id/tabs"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  app:tabGravity="fill"
+                  app:tabMode="fixed" />
+
+              <com.google.android.material.progressindicator.LinearProgressIndicator
+                  android:id="@+id/progress"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:max="100"
+                  android:visibility="gone" />
+
+              <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                  android:id="@+id/refresh"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1">
+
+                  <FrameLayout
+                      android:id="@+id/container"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent" />
+              </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+              <View
+                  android:layout_width="match_parent"
+                  android:layout_height="1dp"
+                  android:background="?attr/colorOutlineVariant" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="52dp"
+                  android:background="?attr/colorSurface"
+                  android:orientation="horizontal">
+
+                  <ImageButton
+                      android:id="@+id/btn_back"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
+                      android:background="?attr/selectableItemBackgroundBorderless"
+                      android:contentDescription="@string/back"
+                      android:scaleType="center"
+                      android:src="@drawable/ic_back" />
+
+                  <ImageButton
+                      android:id="@+id/btn_forward"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
+                      android:background="?attr/selectableItemBackgroundBorderless"
+                      android:contentDescription="@string/forward"
+                      android:scaleType="center"
+                      android:src="@drawable/ic_forward" />
+
+                  <ImageButton
+                      android:id="@+id/btn_reload"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
+                      android:background="?attr/selectableItemBackgroundBorderless"
+                      android:contentDescription="@string/reload"
+                      android:scaleType="center"
+                      android:src="@drawable/ic_reload" />
+
+                  <ImageButton
+                      android:id="@+id/btn_home"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
+                      android:background="?attr/selectableItemBackgroundBorderless"
+                      android:contentDescription="@string/home"
+                      android:scaleType="center"
+                      android:src="@drawable/ic_home" />
+              </LinearLayout>
+
+          </LinearLayout>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_back.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:tint="?attr/colorControlNormal"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="@android:color/white"
+                  android:pathData="M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_forward.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:tint="?attr/colorControlNormal"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="@android:color/white"
+                  android:pathData="M12,4l-1.41,1.41L16.17,11H4v2h12.17l-5.58,5.59L12,20l8,-8z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_reload.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:tint="?attr/colorControlNormal"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="@android:color/white"
+                  android:pathData="M17.65,6.35C16.2,4.9 14.21,4 12,4c-4.42,0 -7.99,3.58 -7.99,8s3.57,8 7.99,8c3.73,0 6.84,-2.55 7.73,-6h-2.08c-0.82,2.33 -3.04,4 -5.65,4 -3.31,0 -6,-2.69 -6,-6s2.69,-6 6,-6c1.66,0 3.14,0.69 4.22,1.78L13,11h7V4l-2.35,2.35z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_home.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:tint="?attr/colorControlNormal"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="@android:color/white"
+                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE
+          mkdir -p icons
+          mkdir -p icons
+          cat > icons/1.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M30,34h48a6,6 0 0 1 6,6v34a6,6 0 0 1 -6,6h-48a6,6 0 0 1 -6,-6v-34a6,6 0 0 1 6,-6z" />
+              <path android:fillColor="#FF8A3D" android:pathData="M28,24h12a4,4 0 0 1 4,4v4a4,4 0 0 1 -4,4h-12a4,4 0 0 1 -4,-4v-4a4,4 0 0 1 4,-4z" />
+              <path android:fillColor="#3DDC84" android:pathData="M48,24h12a4,4 0 0 1 4,4v4a4,4 0 0 1 -4,4h-12a4,4 0 0 1 -4,-4v-4a4,4 0 0 1 4,-4z" />
+              <path android:fillColor="#4DA3FF" android:pathData="M68,24h12a4,4 0 0 1 4,4v4a4,4 0 0 1 -4,4h-12a4,4 0 0 1 -4,-4v-4a4,4 0 0 1 4,-4z" />
+              <path android:fillColor="#C9D1E3" android:pathData="M35,46h38a3,3 0 0 1 3,3v0a3,3 0 0 1 -3,3h-38a3,3 0 0 1 -3,-3v0a3,3 0 0 1 3,-3z" />
+              <path android:fillColor="#C9D1E3" android:pathData="M35,58h24a3,3 0 0 1 3,3v0a3,3 0 0 1 -3,3h-24a3,3 0 0 1 -3,-3v0a3,3 0 0 1 3,-3z" />
+              <path android:fillColor="#C9D1E3" android:pathData="M35,68h32a3,3 0 0 1 3,3v0a3,3 0 0 1 -3,3h-32a3,3 0 0 1 -3,-3v0a3,3 0 0 1 3,-3z" />
+          </vector>
+          EOF_FILE
+          printf '%s' '#1F2A44' > icons/1.bg
+          mkdir -p icons
+          cat > icons/2.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M28,34 L41,34 L38,50 L22,50z" />
+              <path android:fillColor="#FFD166" android:pathData="M41,34 L54,34 L54,50 L38,50z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M54,34 L67,34 L70,50 L54,50z" />
+              <path android:fillColor="#FFD166" android:pathData="M67,34 L80,34 L86,50 L70,50z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M31,50h46a3,3 0 0 1 3,3v26a3,3 0 0 1 -3,3h-46a3,3 0 0 1 -3,-3v-26a3,3 0 0 1 3,-3z" />
+              <path android:fillColor="#7C3AED" android:pathData="M50,60h12a2,2 0 0 1 2,2v18a2,2 0 0 1 -2,2h-12a2,2 0 0 1 -2,-2v-18a2,2 0 0 1 2,-2z" />
+              <path android:fillColor="#7C3AED" android:pathData="M34,60h8a2,2 0 0 1 2,2v8a2,2 0 0 1 -2,2h-8a2,2 0 0 1 -2,-2v-8a2,2 0 0 1 2,-2z" />
+              <path android:fillColor="#7C3AED" android:pathData="M70,60h4a2,2 0 0 1 2,2v8a2,2 0 0 1 -2,2h-4a2,2 0 0 1 -2,-2v-8a2,2 0 0 1 2,-2z" />
+          </vector>
+          EOF_FILE
+          printf '%s' '#7C3AED' > icons/2.bg
+          mkdir -p icons
+          cat > icons/3.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M39,38h30a15,15 0 0 1 15,15v0a15,15 0 0 1 -15,15h-30a15,15 0 0 1 -15,-15v0a15,15 0 0 1 15,-15z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M25,66a11,11 0 1 0 22,0a11,11 0 1 0 -22,0z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M61,66a11,11 0 1 0 22,0a11,11 0 1 0 -22,0z" />
+              <path android:fillColor="#0B3D2E" android:pathData="M35,48h10a2,2 0 0 1 2,2v1a2,2 0 0 1 -2,2h-10a2,2 0 0 1 -2,-2v-1a2,2 0 0 1 2,-2z" />
+              <path android:fillColor="#0B3D2E" android:pathData="M39.5,43.5h1a2,2 0 0 1 2,2v10a2,2 0 0 1 -2,2h-1a2,2 0 0 1 -2,-2v-10a2,2 0 0 1 2,-2z" />
+              <path android:fillColor="#E53935" android:pathData="M64.5,47a3.5,3.5 0 1 0 7,0a3.5,3.5 0 1 0 -7,0z" />
+              <path android:fillColor="#FBC02D" android:pathData="M72.5,53a3.5,3.5 0 1 0 7,0a3.5,3.5 0 1 0 -7,0z" />
+              <path android:fillColor="#1E88E5" android:pathData="M64.5,59a3.5,3.5 0 1 0 7,0a3.5,3.5 0 1 0 -7,0z" />
+              <path android:fillColor="#43A047" android:pathData="M56.5,53a3.5,3.5 0 1 0 7,0a3.5,3.5 0 1 0 -7,0z" />
+          </vector>
+          EOF_FILE
+          printf '%s' '#0B3D2E' > icons/3.bg
+          mkdir -p icons
+          cat > icons/4.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#A5F3FF" android:pathData="M40,40 L50,40 L44,52 L28,52z" />
+              <path android:fillColor="#E0FCFF" android:pathData="M50,40 L58,40 L64,52 L44,52z" />
+              <path android:fillColor="#7DEBFF" android:pathData="M58,40 L68,40 L80,52 L64,52z" />
+              <path android:fillColor="#29B6F6" android:pathData="M28,52 L44,52 L54,82z" />
+              <path android:fillColor="#4FC3F7" android:pathData="M44,52 L64,52 L54,82z" />
+              <path android:fillColor="#0288D1" android:pathData="M64,52 L80,52 L54,82z" />
+          </vector>
+          EOF_FILE
+          printf '%s' '#0B1B3A' > icons/4.bg
+          mkdir -p icons
+          cat > icons/5.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M52,22h4a10,10 0 0 1 10,10v6a10,10 0 0 1 -10,10h-4a10,10 0 0 1 -10,-10v-6a10,10 0 0 1 10,-10z" />
+              <path android:fillColor="#1B1F3B" android:pathData="M52,27h4a5,5 0 0 1 5,5v11a5,5 0 0 1 -5,5h-4a5,5 0 0 1 -5,-5v-11a5,5 0 0 1 5,-5z" />
+              <path android:fillColor="#FF7A45" android:pathData="M36,38h36a6,6 0 0 1 6,6v34a6,6 0 0 1 -6,6h-36a6,6 0 0 1 -6,-6v-34a6,6 0 0 1 6,-6z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M38,74 L38,50 L46,50 L54,62 L62,50 L70,50 L70,74 L63,74 L63,60 L56,70 L52,70 L45,60 L45,74z" />
+          </vector>
+          EOF_FILE
+          printf '%s' '#1B1F3B' > icons/5.bg
+          case "$ICON" in 1|2|3|4|5) ;; *) echo "ICON must be 1, 2, 3, 4 or 5"; exit 1;; esac
+          mkdir -p app/src/main/res/drawable app/src/main/res/values
+          cp "icons/$ICON.xml" app/src/main/res/drawable/ic_launcher_foreground.xml
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">%s</color>\n</resources>\n' "$(cat "icons/$ICON.bg")" > app/src/main/res/values/ic_launcher_background.xml
+
+      - name: Install signing key
+        run: |
+          mkdir -p ~/.android
+          echo 'MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWtMIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFHP+iQ7+vla32FmPIFDffDiZ5ClKAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ54fhaX//WGTFHy20qhN51QSCBNDoanKetKS1tV/HxsZai8BjC8Qlfo7hRznVo+C0p+ZUdlTwX6PUzo1QP51qiOneFuZUw210xjhcz+/X4i7W/qTYuuuMyFkkrfYNclZPngieBmiAVNEckGwYmVlrJ5DCUN6I3iuDVvBGyN6fUmeYQ6uUphNemIi6s2QNSFdaM1NF2hVf6zUsklVOcBT/xTKlW8VRw/HVA4WBPzYsU+U3Z7zov8hkI3FJ4MJLMXAcEb4YKvJjByoyS2LLYb4YO4R18JumaJZ+v7k8hAAQ7/XlFQF3aWCh162yw+/9+TLMlFgpplFvuSubp4DxJ3kDpzisSlxUBnKyYfXeF/tk9UHA+RmFbeO6OIjaQYsO4JXxyztl8EULXPHI32tjIZasLWjCaQSJCiLbJ67ouSK9c7g6xcbLOaiwIitjIV8KAZGRDxwvpufUV4XiixFp9Qr2aS9AvGlnvCs4AX8xgWeDl+YHKYT8ulOA1C1nd5140o2iMHj/w20GGnvy81dfouMqxG8IQBwyRuHWBMzCVlaL5HWvNRjnyEn7FYGCZaMWANMOgyX6NSLQSjMKUGS3Tu+Bovq0UCQv9RNlIZtaCzGUWCXb6LsVbWGM5OuhJ3VLEst3xRTetUk5MLfcVOjr4HZMrRz7pBHFYhP4ZfEod0pA7PoqqgltdtNar+gx+f+RwsuB4yvmep/3M8t5IU3xdUDsLhweqKJmeB78ARMgU7fspq7S/e+tLkHYrPwo4kNT95PEobrHcRxow3OIVOoGPVXuGm5m0NKw8Iw/u8y/1CLRMJPhzI3nXwqMpyCNJMntAWwG3xDwqhCZu3AaQRUtUjJion5dJuZGmSaWkd1vyoYe4hcdhmRr5Luf28ROoCTdpxnSgdoXiDPGnmZAiiV3O6t8LrYwsGu1anGajDmsbtdD2r8zPZ3KDrZ2EZAmTzKl6m+mQtxeuyEpWzeIhKuQENs2tLHGbd8EdT7K7XSRMCsJ936ZUSoaVE0YXVJb3BgLVGItrX1qfskRSG5A7ehI2/esqFLMDROo9hjjWeGtUVwZDz1YIt6iWA82XAzo1Ndd+8pzQ2j11iLWw/uBLHN56RfsXdTkAFA1BSv/+07XGlbde+ethhEN+ivjYB+UHUxjHIfLagtjI7qT1PS1z9/VUdey0geHMsO+gdlWUaGddetEOgW+aRtUrWJLQeaOhffDBtvX/ijTGHWXQfM8yMItOhbVpuU5ACtA7S3A6PNNWFH7/W33GHwqEiBIt8t0XPlrSQemhd5LvWwEsmcjGsKhqHGVhWv32nclTtASBGnHX1rZHNaIbPyKcI2+fpL4y+v4YkkhlBG4OFLkPJLkJTBudMHzXr344SuXIhsuy14WJ2mrndJiwR+yxObKkHSRM02WqYWZer+f/CzR1Br1uqGgEovjFlRXQQgFQfoZkGNFBgYysxLsYaqaS2EBpswZkN0YqC/nILwIMjeml6rUY7CVtPBSQLpxNXHcBM1HvWkFmFWNRbKFl61nPFS1kztHL2wzy/3I5Mb21KePqx4pGrJDnTD8oGGLhJqjahFwP2VGXDLNHl3L5dMK1cT8TwYEmpjzfZLX9EzpCwxUsTY9koOYXB4Lh72NSBGfml68KmQdqrCCvKvTmoJgb1vzhic3ZJKT0CeGUKo1PzFSMC0GCSqGSIb3DQEJFDEgHh4AYQBuAGQAcgBvAGkAZABkAGUAYgB1AGcAawBlAHkwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5NzA1ODUyNzc1NjCCBDEGCSqGSIb3DQEHBqCCBCIwggQeAgEAMIIEFwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSeOc5DIcEVwQpaiLMIsfvpgJFnWQICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEDPGJPIbIB7h6SCshl6vhr+AggOg4tGqb4PHnjtHG+E36/PM5fLJRhSVk1z5nLwYPovI2fgTy31i/kgGIs02bqrsV1KT8tMni6U7va9A9UNDIZewjnWLfv/j8wFuSJwun1svdHnD0Zj3qrN5YCZtCcswxmCKMVO5hXepb4MPePt6ae5WvLzya7shTRXTsDDWVCr7Lkd87iq5sMXnViiLlf4EeI+EIuGqbf9aDqv9fxx+wuMELmnFJ3UEASHgMGK8MpMzfMvWFuX+gZ6ap8ewly4mB9QFeN895ik2SRaaW2eV3Y6FLMSbvtdmI33ZtGVnCIZGvCqHux6VKM3cjshAAv2aa+2AtJFQAT2ZFEl9BU6u+YRZzvmsfEPMzfsHZ3UoIrXldR1XlaULYKI3FcO3hvY4ZDwCNbC/QPgerNCPWLYrwnVMxZ1uyB6PZXRBb1Hk+vL0SoA5zt5H+44Z4cNyyD3DFLvJNaXiylgAxh/hHeP4IsgrWXg4cSYGrmlro5uJnobzxtGSn2i5px+4D15DqyiUwSzbalNAq+j2FdB5hBzi2o4QKTiy5UbXvWudUrEKiDjt+YMd+g6xdQR9/z3CdJYE5tLPsmB9rhdQs+F9knknHW431dae7dURv+U61wia4dXpqdD4St7dwoePUpQixmBiWhm52qBRue1X7qYiI+qlfMssl0+NFskKY1CKpKIdH3HqdVEpPgu7Xnb86/mgTV03+aa56U6yedLbj7hczeIBzG8EzYPEkJNgB7v8RS0VFMZ0pzT+367XN+SRXMj2ZPkGYNVGSsBhBZJwGtsmnY780dbE0HTwgQ7PI0Zk4KD60BLB7sCv5UdP0xvhZcqxlu8rZOCVbnlkj5BzidwDjEnCQkkIT5/30dzWGZzqLz3iHSmD7KQrnSlV8d6ly/IF5XacXZK3kGo+ve0wcj/hy4Vq18MiKw0rx1YN2YdsPlRjlUW6mSrTCXBPoKfuc3VpE9W7nzl6ynz1bNZSwCUvNGnD8R0N6xRS8FEF/O+WMSl4xIFmeAe9AqloPgbJG1BZ5LYkiz6qS6aFgZwymFH/2T61wxJiOMLEUx+6NPjZXn9w6NaVutyRy10DA5YkTSf4Yola7+byz5gBnLhOA90mNSrO2BiuvL0oUvSAiQRoeW91LK1Aka4Ob8CE7SidDMMh6CiDXIfVKoPfAB72577lD1k0yW8NnzkxI4cEWibjeMcwCXd5lko222iAOU9Ll10CH2HoTRXDmIKjgdGjWkbwN4PBUTMOjzBNMDEwDQYJYIZIAWUDBAIBBQAEIPe9cdmDjbmCgSBp2Qpg+TQac/U68Hr5dSQKfJpevRjHBBSOMxsqrqPVcCFrleR5tSHdYhBkRQICJxA=' | base64 -d > ~/.android/debug.keystore
+
+      - name: Build APK
+        working-directory: MultiShop
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultiShop-v2-apk
+          path: MultiShop/app/build/outputs/apk/debug/app-debug.apk
